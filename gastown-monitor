@@ -1,0 +1,295 @@
+#!/usr/bin/env python3
+"""
+Gas Town Monitor - Live TUI dashboard for Gas Town orchestration system
+https://github.com/gastown-publish/gastown-monitor
+"""
+
+import subprocess
+import json
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+import sys
+import os
+
+try:
+    from rich.console import Console
+    from rich.live import Live
+    from rich.table import Table
+    from rich.layout import Layout
+    from rich.panel import Panel
+    from rich.text import Text
+    from rich import box
+except ImportError:
+    print("Error: rich library not found. Install with: pip install rich")
+    sys.exit(1)
+
+
+__version__ = "1.0.0"
+
+
+class GasTownMonitor:
+    def __init__(self, gt_root="/home/gastown/gt"):
+        self.gt_root = Path(gt_root)
+        self.console = Console()
+
+    def run_command(self, cmd, shell=False):
+        """Run a command and return output"""
+        try:
+            if shell:
+                result = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=5)
+            else:
+                result = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+            return result.stdout.strip() if result.returncode == 0 else None
+        except Exception:
+            return None
+
+    def get_tmux_sessions(self):
+        """Get all tmux sessions with their status"""
+        output = self.run_command("tmux list-sessions -F '#{session_name}|#{session_created}|#{session_attached}'", shell=True)
+        if not output:
+            return []
+
+        sessions = []
+        for line in output.split('\n'):
+            if '|' in line:
+                parts = line.split('|')
+                if len(parts) >= 3:
+                    sessions.append({
+                        'name': parts[0],
+                        'created': int(parts[1]),
+                        'attached': parts[2] == '1'
+                    })
+        return sessions
+
+    def get_session_process(self, session_name):
+        """Get the main process running in a session"""
+        cmd = f"tmux list-panes -t {session_name} -F '{{{{pane_current_command}}}}' 2>/dev/null | head -1"
+        output = self.run_command(cmd, shell=True)
+        return output if output else "unknown"
+
+    def get_agent_type(self, session_name):
+        """Determine agent type from session name"""
+        if 'mayor' in session_name.lower():
+            return '🎩 Mayor'
+        elif 'deacon' in session_name.lower():
+            return '🐺 Deacon'
+        elif 'witness' in session_name.lower():
+            return '🦉 Witness'
+        elif 'refinery' in session_name.lower():
+            return '🏭 Refinery'
+        elif 'crew' in session_name.lower():
+            return '👷 Crew'
+        elif any(x in session_name.lower() for x in ['polecat', 'amber', 'basalt', 'emerald', 'garnet', 'granite', 'jade', 'jasper', 'lapis', 'malachite', 'marble', 'onyx', 'opal', 'pearl', 'pyrite', 'quartz', 'ruby', 'shale', 'slate', 'topaz', 'turquoise']):
+            return '😺 Polecat'
+        elif 'monitor' in session_name.lower():
+            return '🔍 Monitor'
+        else:
+            return '🔧 Other'
+
+    def get_session_age(self, created_timestamp):
+        """Calculate session age in human readable format"""
+        now = datetime.now().timestamp()
+        age_seconds = int(now - created_timestamp)
+
+        if age_seconds < 60:
+            return f"{age_seconds}s"
+        elif age_seconds < 3600:
+            return f"{age_seconds // 60}m"
+        elif age_seconds < 86400:
+            hours = age_seconds // 3600
+            mins = (age_seconds % 3600) // 60
+            return f"{hours}h {mins}m"
+        else:
+            days = age_seconds // 86400
+            hours = (age_seconds % 86400) // 3600
+            return f"{days}d {hours}h"
+
+    def get_beads_stats(self):
+        """Get beads statistics"""
+        try:
+            output = self.run_command("bd stats", shell=True)
+            if output:
+                # Extract stats from output
+                lines = output.split('\n')
+                stats = {}
+                for line in lines:
+                    if 'Total Issues:' in line:
+                        stats['total'] = line.split(':')[1].strip()
+                    elif 'Open:' in line and 'Total' not in line:
+                        stats['open'] = line.split(':')[1].strip()
+                    elif 'Closed:' in line:
+                        stats['closed'] = line.split(':')[1].strip()
+                    elif 'Ready to Work:' in line:
+                        stats['ready'] = line.split(':')[1].strip()
+                return stats if stats else None
+        except Exception:
+            pass
+        return None
+
+    def get_git_status(self):
+        """Get git status"""
+        try:
+            os.chdir(self.gt_root)
+
+            # Check if ahead/behind
+            ahead = self.run_command("git rev-list --count @{u}..HEAD 2>/dev/null", shell=True)
+            behind = self.run_command("git rev-list --count HEAD..@{u} 2>/dev/null", shell=True)
+
+            # Check uncommitted changes
+            status = self.run_command("git status --short 2>/dev/null | wc -l", shell=True)
+
+            return {
+                'ahead': int(ahead) if ahead else 0,
+                'behind': int(behind) if behind else 0,
+                'uncommitted': int(status) if status else 0
+            }
+        except Exception:
+            return None
+
+    def create_sessions_table(self, sessions):
+        """Create the sessions status table"""
+        table = Table(
+            title="🌐 Gas Town Sessions",
+            box=box.ROUNDED,
+            show_header=True,
+            header_style="bold cyan"
+        )
+
+        table.add_column("Type", style="cyan", width=12)
+        table.add_column("Session", style="yellow", width=35)
+        table.add_column("Process", style="green", width=15)
+        table.add_column("Age", style="magenta", width=10)
+        table.add_column("Status", style="bold green", width=8)
+
+        # Group sessions by type
+        session_groups = {}
+        for session in sessions:
+            agent_type = self.get_agent_type(session['name'])
+            if agent_type not in session_groups:
+                session_groups[agent_type] = []
+            session_groups[agent_type].append(session)
+
+        # Sort groups by priority
+        priority = ['🎩 Mayor', '🐺 Deacon', '🦉 Witness', '🏭 Refinery', '👷 Crew', '😺 Polecat', '🔍 Monitor', '🔧 Other']
+
+        total_sessions = 0
+        for agent_type in priority:
+            if agent_type in session_groups:
+                for session in sorted(session_groups[agent_type], key=lambda x: x['name']):
+                    process = self.get_session_process(session['name'])
+                    age = self.get_session_age(session['created'])
+                    status = "●" if session['attached'] else "○"
+
+                    table.add_row(
+                        agent_type,
+                        session['name'],
+                        process,
+                        age,
+                        f"[bold green]{status} Alive[/]"
+                    )
+                    total_sessions += 1
+
+        return table, total_sessions
+
+    def create_stats_panel(self, beads_stats, git_status, total_sessions):
+        """Create the statistics panel"""
+        stats_text = Text()
+
+        # Session count
+        stats_text.append(f"📊 Sessions: ", style="bold cyan")
+        stats_text.append(f"{total_sessions} alive\n", style="bold green")
+
+        # Beads stats
+        if beads_stats:
+            stats_text.append("\n📦 Beads:\n", style="bold cyan")
+            stats_text.append(f"  Total: {beads_stats.get('total', 'N/A')}\n", style="white")
+            stats_text.append(f"  Open: {beads_stats.get('open', 'N/A')}\n", style="yellow")
+            stats_text.append(f"  Ready: {beads_stats.get('ready', 'N/A')}\n", style="green")
+            stats_text.append(f"  Closed: {beads_stats.get('closed', 'N/A')}\n", style="blue")
+
+        # Git status
+        if git_status:
+            stats_text.append("\n🔀 Git:\n", style="bold cyan")
+            if git_status['ahead'] > 0:
+                stats_text.append(f"  ↑ {git_status['ahead']} ahead\n", style="yellow")
+            if git_status['behind'] > 0:
+                stats_text.append(f"  ↓ {git_status['behind']} behind\n", style="red")
+            if git_status['uncommitted'] > 0:
+                stats_text.append(f"  ✗ {git_status['uncommitted']} uncommitted\n", style="yellow")
+            if git_status['ahead'] == 0 and git_status['behind'] == 0 and git_status['uncommitted'] == 0:
+                stats_text.append("  ✓ Clean & synced\n", style="green")
+
+        return Panel(stats_text, title="📈 Statistics", border_style="cyan")
+
+    def create_header(self):
+        """Create the header panel"""
+        now = datetime.now(timezone.utc)
+        header = Text()
+        header.append("⚙️  GAS TOWN MONITOR  ⚙️\n", style="bold cyan")
+        header.append(f"Town: {self.gt_root.name} | ", style="white")
+        header.append(f"Updated: {now.strftime('%Y-%m-%d %H:%M:%S')} UTC\n", style="dim")
+        header.append("Press Ctrl+C to exit", style="dim italic")
+
+        return Panel(header, border_style="cyan", box=box.DOUBLE)
+
+    def create_layout(self):
+        """Create the full dashboard layout"""
+        # Get all data
+        sessions = self.get_tmux_sessions()
+        sessions_table, total_sessions = self.create_sessions_table(sessions)
+        beads_stats = self.get_beads_stats()
+        git_status = self.get_git_status()
+
+        # Create layout
+        layout = Layout()
+        layout.split_column(
+            Layout(name="header", size=5),
+            Layout(name="body"),
+            Layout(name="footer", size=3)
+        )
+
+        layout["body"].split_row(
+            Layout(name="main", ratio=3),
+            Layout(name="sidebar", ratio=1)
+        )
+
+        # Fill layout
+        layout["header"].update(self.create_header())
+        layout["main"].update(sessions_table)
+        layout["sidebar"].update(self.create_stats_panel(beads_stats, git_status, total_sessions))
+
+        # Footer
+        footer_text = Text()
+        footer_text.append(f"🔄 Auto-refresh: 5s | ", style="dim")
+        footer_text.append(f"Gas Town Monitor v{__version__}", style="italic dim")
+        layout["footer"].update(Panel(footer_text, border_style="dim"))
+
+        return layout
+
+    def run(self, refresh_interval=5):
+        """Run the TUI dashboard"""
+        try:
+            with Live(self.create_layout(), refresh_per_second=1, screen=True) as live:
+                while True:
+                    time.sleep(refresh_interval)
+                    live.update(self.create_layout())
+        except KeyboardInterrupt:
+            self.console.print("\n[yellow]Monitor stopped by user[/yellow]")
+
+
+def main():
+    # Check if we're in a Gas Town directory
+    gt_root = os.environ.get('GT_ROOT', '/home/gastown/gt')
+
+    if not Path(gt_root).exists():
+        print(f"Error: Gas Town root not found at {gt_root}")
+        print("Set GT_ROOT environment variable to your Gas Town directory")
+        sys.exit(1)
+
+    monitor = GasTownMonitor(gt_root)
+    monitor.run(refresh_interval=5)
+
+
+if __name__ == "__main__":
+    main()
